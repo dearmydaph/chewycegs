@@ -60,7 +60,7 @@ Deno.serve(async(req)=>{
   if(admin){const profiles=await api('/rest/v1/profiles?role=eq.member&select=username');return reply({admin:true,state:s,version:row.version,accounts:profiles.map((p:any)=>p.username).filter(Boolean)})}
   if(user.app_metadata?.chewy_must_change)return reply({admin:false,handle,mustChange:true});
   const items=s.items.filter((x:any)=>x.joiner===handle);const ids=new Set(items.map((x:any)=>x.id));
-  return reply({admin:false,handle,state:{...publicData(s),items,history:s.history.filter((x:any)=>x.joiner===handle),shipped:s.shipped.filter((id:number)=>ids.has(id)),reviews:s.reviews.filter((x:any)=>x.joiner===handle)}});
+  return reply({admin:false,handle,state:{...publicData(s),items,history:s.history.filter((x:any)=>x.joiner===handle),shipped:s.shipped.filter((id:number)=>ids.has(id)),reviews:s.reviews.filter((x:any)=>x.joiner===handle),credits:(s.credits||[]).filter((x:any)=>x.handle===handle),pixKey:typeof s.pixKey==='string'?s.pixKey:''}});
  }
  if(action==='activate'&&!admin){
   if(typeof b.password!=='string'||b.password.length<8||b.password.length>128)throw new Error('Senha inválida.');
@@ -83,7 +83,7 @@ Deno.serve(async(req)=>{
  if(action==='save'&&admin){
   const next=b.state;
   if(!next||typeof next!=='object'||JSON.stringify(next).length>4000000||!['items','reviews','history','shipped','refunds','credits','sets'].every(k=>Array.isArray(next[k])))throw new Error('Dados inválidos.');
-  if(next.categories!==undefined&&(!Array.isArray(next.categories)||next.categories.length>1000||next.categories.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>80)))throw new Error('Categorias inválidas.');if(['rules','terms'].some(k=>next[k]!==undefined&&(typeof next[k]!=='string'||next[k].length>20000)))throw new Error('Texto muito longo.');
+  if(next.pixKey!==undefined&&(typeof next.pixKey!=='string'||next.pixKey.length>160))throw new Error('Chave Pix inválida.');if(next.categories!==undefined&&(!Array.isArray(next.categories)||next.categories.length>1000||next.categories.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>80)))throw new Error('Categorias inválidas.');if(['rules','terms'].some(k=>next[k]!==undefined&&(typeof next[k]!=='string'||next[k].length>20000)))throw new Error('Texto muito longo.');
   if(b.version!==row.version)throw new Error('Dados atualizados em outra sessão. Recarregue a página.');
   const version=await save(next,row.version);return reply({ok:true,version});
  }
