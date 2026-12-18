@@ -9,6 +9,23 @@ async function api(path:string,opts:RequestInit={},token=secret){
 const validHandle=(h:unknown):h is string=>typeof h==='string'&&/^@[a-z0-9_.]{1,30}$/.test(h);
 const managedEmail=(u:any)=>u?.app_metadata?.chewy_managed===true&&typeof u.email==='string'&&u.email.endsWith('@joiners.chewycegs.invalid');
 const stages=['item','frete','taxa'];
+const LATE_START='2026-12-19',LATE_AMOUNT=5;
+const localDay=()=>{const p=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Maceio',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());return ['year','month','day'].map(t=>p.find(x=>x.type===t)!.value).join('-')};
+function dateOK(v:any){return typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v+'T00:00:00Z'))&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v}
+const nextDay=(d:string)=>new Date(Date.parse(d+'T00:00:00Z')+86400000).toISOString().slice(0,10);
+function assessLate(s:any,today:string){
+ s.lateFees=Array.isArray(s.lateFees)?s.lateFees:[];s.lateReviews=Array.isArray(s.lateReviews)?s.lateReviews:[];
+ if(today<LATE_START)return;
+ const first=new Map<string,string>();
+ for(const x of s.items||[]){if(!validHandle(x.joiner))continue;for(const k of stages){const q=x[k];if(q?.status!=='Liberado'||!Number.isFinite(q.value)||q.value<=0||!dateOK(q.due)||q.due>=today)continue;const start=[LATE_START,nextDay(q.due),dateOK(q.lateSince)?q.lateSince:LATE_START].sort().at(-1)!;if(start<=today&&(!first.has(x.joiner)||start<first.get(x.joiner)!))first.set(x.joiner,start)}}
+ const done=new Set(s.lateFees.map((f:any)=>f.joiner+'|'+f.date));for(const [joiner,start] of first){for(let d=start;d<=today;d=nextDay(d)){const key=joiner+'|'+d;if(!done.has(key)){s.lateFees.push({joiner,date:d,amount:LATE_AMOUNT,status:'Pendente'});done.add(key)}}}
+}
+function retainLate(s:any,next:any,today:string){
+ next.lateFees=s.lateFees;next.lateReviews=s.lateReviews;
+ const before=new Map((s.items||[]).map((x:any)=>[x.id,x]));
+ for(const x of next.items){const prev:any=before.get(x.id);for(const k of stages){const q=x[k];if(!q||typeof q!=='object')continue;delete q.lateSince;if(q.status==='Liberado'){const old=prev?.[k];if(prev?.joiner===x.joiner&&old?.status==='Liberado'&&old.due===q.due){if(dateOK(old.lateSince))q.lateSince=old.lateSince}else q.lateSince=today}}}
+ assessLate(next,today);
+}
 const publicData=(s:any)=>({sets:s.sets||[],rules:s.rules||'',terms:s.terms||'',categories:s.categories||[],fees:s.fees,rates:s.rates});
 Deno.serve(async(req)=>{
  if(req.method==='OPTIONS')return new Response(null,{headers:cors});
@@ -32,6 +49,7 @@ Deno.serve(async(req)=>{
  const admin=profile.role==='admin',handle=profile.username;
  if(!admin&&(!managedEmail(user)||!validHandle(handle)))return reply({error:'Conta não cadastrada pela ADM.'},403);
  if(!admin&&user.app_metadata?.chewy_must_change&&action!=='activate'&&action!=='load')return reply({error:'Altere sua senha provisória.'},403);
+ const today=localDay();assessLate(s,today);
  async function save(next:any,version:number){
   const rows=await api('/rest/v1/chewy_portal_state?id=eq.1&version=eq.'+version,{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({payload:next,version:version+1})});
   if(rows.length!==1)throw new Error('Dados atualizados em outra sessão. Recarregue a página antes de tentar novamente.');
@@ -60,7 +78,7 @@ Deno.serve(async(req)=>{
   if(admin){const profiles=await api('/rest/v1/profiles?role=eq.member&select=username');return reply({admin:true,state:s,version:row.version,accounts:profiles.map((p:any)=>p.username).filter(Boolean)})}
   if(user.app_metadata?.chewy_must_change)return reply({admin:false,handle,mustChange:true});
   const items=s.items.filter((x:any)=>x.joiner===handle);const ids=new Set(items.map((x:any)=>x.id));
-  return reply({admin:false,handle,state:{...publicData(s),items,history:s.history.filter((x:any)=>x.joiner===handle),shipped:s.shipped.filter((id:number)=>ids.has(id)),reviews:s.reviews.filter((x:any)=>x.joiner===handle),credits:(s.credits||[]).filter((x:any)=>x.handle===handle),pixKey:typeof s.pixKey==='string'?s.pixKey:''}});
+  return reply({admin:false,handle,state:{...publicData(s),items,history:s.history.filter((x:any)=>x.joiner===handle),shipped:s.shipped.filter((id:number)=>ids.has(id)),reviews:s.reviews.filter((x:any)=>x.joiner===handle),credits:(s.credits||[]).filter((x:any)=>x.handle===handle),pixKey:typeof s.pixKey==='string'?s.pixKey:'',lateFees:s.lateFees.filter((f:any)=>f.joiner===handle),lateReviews:s.lateReviews.filter((r:any)=>r.joiner===handle)}});
  }
  if(action==='activate'&&!admin){
   if(typeof b.password!=='string'||b.password.length<8||b.password.length>128)throw new Error('Senha inválida.');
@@ -85,7 +103,24 @@ Deno.serve(async(req)=>{
   if(!next||typeof next!=='object'||JSON.stringify(next).length>4000000||!['items','reviews','history','shipped','refunds','credits','sets'].every(k=>Array.isArray(next[k])))throw new Error('Dados inválidos.');
   if(next.pixKey!==undefined&&(typeof next.pixKey!=='string'||next.pixKey.length>160))throw new Error('Chave Pix inválida.');if(next.categories!==undefined&&(!Array.isArray(next.categories)||next.categories.length>1000||next.categories.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>80)))throw new Error('Categorias inválidas.');if(['rules','terms'].some(k=>next[k]!==undefined&&(typeof next[k]!=='string'||next[k].length>20000)))throw new Error('Texto muito longo.');
   if(b.version!==row.version)throw new Error('Dados atualizados em outra sessão. Recarregue a página.');
-  const version=await save(next,row.version);return reply({ok:true,version});
+  retainLate(s,next,today);const version=await save(next,row.version);return reply({ok:true,version,lateFees:next.lateFees,lateReviews:next.lateReviews});
+ }
+ if(!admin&&action==='payLateFees'){
+  if(!Array.isArray(b.dates)||!b.dates.length||b.dates.length>3660||typeof b.ref!=='string'||!b.ref.trim()||b.ref.length>200)throw new Error('Confira o comprovante da multa.');
+  const dates=[...new Set(b.dates)];const fees=dates.map(d=>s.lateFees.find((f:any)=>f.joiner===handle&&f.date===d&&f.status==='Pendente'));
+  if(fees.some(f=>!f))throw new Error('Multa atualizada. Recarregue a página.');
+  const id=crypto.randomUUID();s.lateReviews.push({id,joiner:handle,dates,amount:fees.reduce((sum:number,f:any)=>sum+f.amount,0),ref:b.ref.trim(),status:'Em conferência'});fees.forEach((f:any)=>{f.status='Em conferência';f.reviewId=id});await save(s,row.version);return reply({ok:true});
+ }
+ if(admin&&action==='decideLateFee'){
+  if(typeof b.id!=='string'||typeof b.approve!=='boolean')throw new Error('Dados inválidos.');
+  const r=s.lateReviews.find((v:any)=>v.id===b.id&&v.status==='Em conferência');if(!r)throw new Error('Comprovante já analisado.');
+  const fees=s.lateFees.filter((f:any)=>f.joiner===r.joiner&&f.reviewId===r.id&&f.status==='Em conferência');if(fees.length!==r.dates.length)throw new Error('Confira os dias em atraso.');
+  r.status=b.approve?'Pago':'Rejeitado';for(const f of fees){f.status=b.approve?'Pago':'Pendente';if(!b.approve)delete f.reviewId}await save(s,row.version);return reply({ok:true});
+ }
+ if(admin&&action==='waiveLateFees'){
+  if(!validHandle(b.handle)||!Array.isArray(b.dates)||!b.dates.length||b.dates.length>3660)throw new Error('Dados inválidos.');
+  const dates=[...new Set(b.dates)];const fees=dates.map(d=>s.lateFees.find((f:any)=>f.joiner===b.handle&&f.date===d&&f.status==='Pendente'));if(fees.some(f=>!f))throw new Error('Multas atualizadas. Recarregue a página.');
+  fees.forEach((f:any)=>f.status='Isento');await save(s,row.version);return reply({ok:true});
  }
  if(!admin&&action==='pay'){
   if(!stages.includes(b.stage)||!Array.isArray(b.ids)||!b.ids.length||b.ids.length>100||typeof b.ref!=='string'||!b.ref.trim()||b.ref.length>200)throw new Error('Confira a cobrança.');
