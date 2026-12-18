@@ -8,7 +8,7 @@ async function api(path:string,opts:RequestInit={},token=secret){
 }
 const emailFor=(h:string)=>'u'+Array.from(new TextEncoder().encode(h),x=>x.toString(16).padStart(2,'0')).join('')+'@joiners.chewycegs.invalid';
 const stages=['item','frete','taxa'];
-const publicData=(s:any)=>({sets:s.sets||[],rules:s.rules||'',fees:s.fees,rates:s.rates});
+const publicData=(s:any)=>({sets:s.sets||[],rules:s.rules||'',terms:s.terms||'',categories:s.categories||[],fees:s.fees,rates:s.rates});
 Deno.serve(async(req)=>{
  if(req.method==='OPTIONS')return new Response(null,{headers:cors});
  if(req.method!=='POST')return reply({error:'Método inválido.'},405);
@@ -28,6 +28,25 @@ Deno.serve(async(req)=>{
   const rows=await api('/rest/v1/chewy_portal_state?id=eq.1&version=eq.'+version,{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({payload:next,version:version+1})});
   if(rows.length!==1)throw new Error('Dados atualizados em outra sessão. Recarregue a página antes de tentar novamente.');
   return version+1;
+ }
+ if(action==='uploadPhoto'&&admin){
+  const mime:string=b.mime,allowed:Record<string,string>={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'};
+  if(!Object.hasOwn(allowed,mime)||typeof b.data!=='string'||b.data.length>6990510)throw new Error('Arquivo inválido ou maior que 5 MB.');
+  let bytes:Uint8Array;try{bytes=Uint8Array.from(atob(b.data),x=>x.charCodeAt(0))}catch{throw new Error('Arquivo inválido.')}
+  const jpeg=bytes[0]===255&&bytes[1]===216&&bytes[2]===255;
+  const png=[137,80,78,71,13,10,26,10].every((v,i)=>bytes[i]===v);
+  const webp=String.fromCharCode(...bytes.slice(0,4))==='RIFF'&&String.fromCharCode(...bytes.slice(8,12))==='WEBP';
+  if(!bytes.length||bytes.length>5*1024*1024||!(mime==='image/jpeg'?jpeg:mime==='image/png'?png:webp))throw new Error('Formato de imagem inválido.');
+  try{const bucket=await api('/storage/v1/bucket/chewy-photos');if(bucket.public)throw new Error('Configuração de fotos inválida.')}catch(e){try{await api('/storage/v1/bucket',{method:'POST',body:JSON.stringify({id:'chewy-photos',name:'chewy-photos',public:false,file_size_limit:5242880,allowed_mime_types:Object.keys(allowed)})})}catch{const bucket=await api('/storage/v1/bucket/chewy-photos');if(bucket.public)throw new Error('Configuração de fotos inválida.')}}
+  const name=crypto.randomUUID()+'.'+allowed[mime];await api('/storage/v1/object/chewy-photos/'+name,{method:'POST',headers:{'Content-Type':mime,'x-upsert':'false'},body:bytes});
+  return reply({ref:'chewy-photo:'+name});
+ }
+ if(action==='photoLink'){
+  const ref=b.ref;if(typeof ref!=='string'||!/^chewy-photo:[0-9a-f-]{36}\.(jpg|png|webp)$/.test(ref))return reply({error:'Foto inválida.'},400);
+  if(!admin&&!s.items.some((x:any)=>x.joiner===handle&&(x.mainPhoto===ref||Object.values(x.proofs||{}).some((v:any)=>Array.isArray(v)&&v.includes(ref)))))return reply({error:'Foto não disponível.'},403);
+  const signed=await api('/storage/v1/object/sign/chewy-photos/'+ref.slice(12),{method:'POST',body:JSON.stringify({expiresIn:120})});
+  const path=signed.signedURL||signed.signedUrl;if(typeof path!=='string'||!path.startsWith('/object/sign/chewy-photos/'))throw new Error('Não foi possível abrir a foto.');
+  return reply({url:url+'/storage/v1'+path});
  }
  if(action==='load'){
   if(admin){const profiles=await api('/rest/v1/profiles?role=eq.member&select=username');return reply({admin:true,state:s,version:row.version,accounts:profiles.map((p:any)=>p.username).filter(Boolean)})}
@@ -49,6 +68,7 @@ Deno.serve(async(req)=>{
  if(action==='save'&&admin){
   const next=b.state;
   if(!next||typeof next!=='object'||JSON.stringify(next).length>4000000||!['items','reviews','history','shipped','refunds','credits','sets'].every(k=>Array.isArray(next[k])))throw new Error('Dados inválidos.');
+  if(next.categories!==undefined&&(!Array.isArray(next.categories)||next.categories.length>1000||next.categories.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>80)))throw new Error('Categorias inválidas.');if(['rules','terms'].some(k=>next[k]!==undefined&&(typeof next[k]!=='string'||next[k].length>20000)))throw new Error('Texto muito longo.');
   if(b.version!==row.version)throw new Error('Dados atualizados em outra sessão. Recarregue a página.');
   const version=await save(next,row.version);return reply({ok:true,version});
  }
