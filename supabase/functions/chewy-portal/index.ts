@@ -6,7 +6,8 @@ async function api(path:string,opts:RequestInit={},token=secret){
  const text=await r.text(); let data; try{data=JSON.parse(text)}catch{data=text}
  if(!r.ok)throw new Error('Operação não concluída ('+r.status+').');return data;
 }
-const emailFor=(h:string)=>'u'+Array.from(new TextEncoder().encode(h),x=>x.toString(16).padStart(2,'0')).join('')+'@joiners.chewycegs.invalid';
+const validHandle=(h:unknown):h is string=>typeof h==='string'&&/^@[a-z0-9_.]{1,30}$/.test(h);
+const managedEmail=(u:any)=>u?.app_metadata?.chewy_managed===true&&typeof u.email==='string'&&u.email.endsWith('@joiners.chewycegs.invalid');
 const stages=['item','frete','taxa'];
 const publicData=(s:any)=>({sets:s.sets||[],rules:s.rules||'',terms:s.terms||'',categories:s.categories||[],fees:s.fees,rates:s.rates});
 Deno.serve(async(req)=>{
@@ -16,13 +17,20 @@ Deno.serve(async(req)=>{
  const b=await req.json(), action=b.action;
  const [row]=await api('/rest/v1/chewy_portal_state?id=eq.1&select=version,payload'); const s=row.payload;
  if(action==='public')return reply(publicData(s));
+ if(action==='resolveJoiner'){
+  if(!validHandle(b.handle))return reply({error:'Confira o @ e a senha.'},400);
+  const [p]=await api('/rest/v1/profiles?role=eq.member&username=eq.'+encodeURIComponent(b.handle)+'&select=id');
+  if(!p)return reply({error:'Confira o @ e a senha.'},404);
+  const u=await api('/auth/v1/admin/users/'+p.id);if(!managedEmail(u))return reply({error:'Confira o @ e a senha.'},404);
+  return reply({email:u.email});
+ }
  const token=req.headers.get('Authorization')?.replace(/^Bearer /i,'');
  if(!token)return reply({error:'Entre na sua conta.'},401);
  let user;try{user=await api('/auth/v1/user',{},token)}catch{return reply({error:'Sessão inválida.'},401)}
  const [profile]=await api('/rest/v1/profiles?id=eq.'+user.id+'&select=id,username,role');
  if(!profile)return reply({error:'Conta não cadastrada.'},403);
  const admin=profile.role==='admin',handle=profile.username;
- if(!admin&&(!user.app_metadata?.chewy_managed||user.email!==emailFor(handle)))return reply({error:'Conta não cadastrada pela ADM.'},403);
+ if(!admin&&(!managedEmail(user)||!validHandle(handle)))return reply({error:'Conta não cadastrada pela ADM.'},403);
  if(!admin&&user.app_metadata?.chewy_must_change&&action!=='activate'&&action!=='load')return reply({error:'Altere sua senha provisória.'},403);
  async function save(next:any,version:number){
   const rows=await api('/rest/v1/chewy_portal_state?id=eq.1&version=eq.'+version,{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({payload:next,version:version+1})});
@@ -59,10 +67,17 @@ Deno.serve(async(req)=>{
   await api('/auth/v1/admin/users/'+user.id,{method:'PUT',body:JSON.stringify({password:b.password,app_metadata:{...user.app_metadata,chewy_must_change:false}})});
   return reply({ok:true});
  }
+ if(action==='renameJoiner'&&admin){
+  if(!validHandle(b.oldHandle)||!validHandle(b.newHandle)||!Number.isSafeInteger(b.version))return reply({error:'Confira o novo @.'},400);
+  const [p]=await api('/rest/v1/profiles?role=eq.member&username=eq.'+encodeURIComponent(b.oldHandle)+'&select=id');if(!p)return reply({error:'Joiner não encontrado.'},404);
+  const u=await api('/auth/v1/admin/users/'+p.id);if(!managedEmail(u))return reply({error:'Conta não cadastrada pela Chewy.'},403);
+  const result=await api('/rest/v1/rpc/chewy_rename_joiner',{method:'POST',body:JSON.stringify({p_old:b.oldHandle,p_new:b.newHandle,p_version:b.version})});
+  return reply(result,result.ok?200:409);
+ }
  if(action==='addJoiner'&&admin){
   if(typeof b.handle!=='string'||!/^@[a-z0-9_.]{1,30}$/.test(b.handle)||typeof b.password!=='string'||b.password.length<8||b.password.length>128)throw new Error('Dados inválidos.');
   const existing=await api('/rest/v1/profiles?username=eq.'+encodeURIComponent(b.handle)+'&select=id');if(existing.length)throw new Error('Este @ já está cadastrado.');
-  await api('/auth/v1/admin/users',{method:'POST',body:JSON.stringify({email:emailFor(b.handle),password:b.password,email_confirm:true,user_metadata:{username:b.handle},app_metadata:{chewy_managed:true,chewy_must_change:true}})});
+  await api('/auth/v1/admin/users',{method:'POST',body:JSON.stringify({email:'j'+crypto.randomUUID()+'@joiners.chewycegs.invalid',password:b.password,email_confirm:true,user_metadata:{username:b.handle},app_metadata:{chewy_managed:true,chewy_must_change:true}})});
   return reply({ok:true});
  }
  if(action==='save'&&admin){
