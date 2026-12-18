@@ -1,0 +1,52 @@
+'use strict';
+const ROOT='https://qqwptudrvdblkxprriqd.supabase.co';
+const KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFxd3B0dWRydmRibGt4cHJyaXFkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc2MDQ2MDUsImV4cCI6MjExMzE4MDYwNX0.YK6hCvYp3CXOacFRwK7Be0f02wZksgctVP8g6qeEEs8';
+let session=null, isAdmin=false, revision=null, busy=false;
+const originalGo=go, originalReset=resetJoiner, originalToast=toast;
+const originalRules=field('rulesContent').innerHTML;
+const emailFor=h=>'u'+Array.from(new TextEncoder().encode(h),x=>x.toString(16).padStart(2,'0')).join('')+'@joiners.chewycegs.invalid';
+function setSession(value){session=value;try{value?sessionStorage.setItem('chewy-session',JSON.stringify(value)):sessionStorage.removeItem('chewy-session')}catch{}}
+async function jsonRequest(path,body,token=KEY){
+ const res=await fetch(ROOT+path,{method:'POST',headers:{apikey:KEY,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ let data;try{data=await res.json()}catch{throw Error('Servidor indisponível. Tente novamente.')}
+ if(!res.ok||data.error)throw Error(typeof data.error==='string'?data.error:data.msg||'Não foi possível concluir a operação.');
+ return data;
+}
+async function refreshSession(){if(session?.refresh_token&&(!session.expires_at||session.expires_at<Date.now()/1000+60)){setSession(await jsonRequest('/auth/v1/token?grant_type=refresh_token',{refresh_token:session.refresh_token}))}}
+async function call(action,params={}){if(action!=='public')await refreshSession();return jsonRequest('/functions/v1/chewy-portal',{action,...params},action==='public'?KEY:session?.access_token||KEY)}
+function replaceArray(target,source){target.splice(0,target.length,...(Array.isArray(source)?source:[]))}
+function applyPublic(s){replaceArray(sets,s.sets);if(s.rules){field('rulesContent').textContent=s.rules;field('rulesContent').style.whiteSpace='pre-wrap'}else{field('rulesContent').innerHTML=originalRules}
+ if(s.fees){orderFee=s.fees.margin;proxyFees.JPY=s.fees.JPY;proxyFees.CNY=s.fees.CNY;chinaProxyPercent=s.fees.percent}
+ Object.keys(manualRates).forEach(k=>delete manualRates[k]);Object.assign(manualRates,s.rates||{});renderLeftovers();calculate();
+}
+function applyState(s){applyPublic(s);replaceArray(demoItems,s.items);replaceArray(reviews,s.reviews);history=s.history||[];shipped=new Set(s.shipped||[]);refundQueue=s.refunds||[];credits=s.credits||[];nextId=s.nextId||1;nextReviewId=s.nextReviewId||1;selected.clear();adminSelected.clear()}
+function snapshot(){return {items:demoItems,reviews,history,shipped:[...shipped],refunds:refundQueue,credits,sets,nextId,nextReviewId,rules:field('rulesContent').textContent.trim(),fees:{margin:orderFee,JPY:proxyFees.JPY,CNY:proxyFees.CNY,percent:chinaProxyPercent},rates:manualRates}}
+function populateAdmin(){field('adminFee').value=orderFee;field('proxyJPY').value=proxyFees.JPY;field('proxyCNY').value=proxyFees.CNY;field('proxyCNYPercent').value=chinaProxyPercent;for(const k of ['JPY','CNY'])field('manual'+k).value=manualRates[k]||'';field('rulesEdit').value=field('rulesContent').textContent;renderNewAdmin()}
+async function loadAccount(){const d=await call('load');isAdmin=d.admin;revision=d.version??null;demoAccounts.clear();if(d.mustChange){pendingJoiner=d.handle;toggleActivation(true);originalGo('orders');return}
+ applyState(d.state);if(isAdmin){for(const h of d.accounts)demoAccounts.set(h,{active:true});populateAdmin();field('headerLogin').textContent='Minha administração';originalGo('admin')}else{finishJoinerLogin(d.handle);originalGo('orders')}
+ field('connection').textContent='Conectado à Chewy CEGs.';
+}
+go=function(p){if(p==='admin'&&!isAdmin){originalGo('orders');field('lookmsg').textContent='Entre com o e-mail e a senha de administração.';return}if(p==='orders'&&isAdmin){originalGo('admin');return}originalGo(p)};
+async function lookup(e){e.preventDefault();if(busy)return;const raw=field('handle').value.trim(),password=field('joinerPass').value;field('joinerPass').value='';const msg=field('lookmsg');const handle=normalizeHandle(raw);const email=raw.includes('@')&&!raw.startsWith('@')?raw:handle?emailFor(handle):'';if(!email){msg.textContent='Informe seu @ ou e-mail.';return}busy=true;msg.textContent='Entrando…';try{setSession(await jsonRequest('/auth/v1/token?grant_type=password',{email,password}));await loadAccount();msg.textContent=''}catch(err){setSession(null);msg.textContent='Não foi possível entrar. Confira o acesso cadastrado pela ADM.'}finally{busy=false}}
+async function activateJoiner(e){e.preventDefault();if(busy)return;const p=field('newJoinerPass').value,c=field('confirmJoinerPass').value;if(p.length<8||p!==c){field('activationMsg').textContent='Use pelo menos 8 caracteres e confirme a senha.';return}busy=true;try{await call('activate',{password:p});e.target.reset();await loadAccount()}catch(err){field('activationMsg').textContent=err.message}finally{busy=false}}
+resetJoiner=async function(){const old=session;setSession(null);isAdmin=false;revision=null;demoAccounts.clear();replaceArray(demoItems,[]);replaceArray(reviews,[]);history=[];shipped.clear();refundQueue=[];credits=[];originalReset();originalGo('home');if(old)try{await jsonRequest('/auth/v1/logout',{},old.access_token)}catch{}try{applyPublic(await call('public'))}catch{}};
+async function addJoiner(e){e.preventDefault();if(!isAdmin||busy)return;const handle=normalizeHandle(field('adminJoinerHandle').value),password=field('adminTempPass').value,msg=field('joinerAdminMsg');if(!handle||password.length<8){msg.textContent='Informe @ e senha provisória com pelo menos 8 caracteres.';return}busy=true;try{await call('addJoiner',{handle,password});demoAccounts.set(handle,{active:true,mustChange:true});e.target.reset();renderNewAdmin();msg.textContent='Joiner cadastrado. Envie a senha provisória por um canal privado.'}catch(err){msg.textContent=err.message}finally{busy=false}}
+async function persistAdmin(){const d=await call('save',{state:snapshot(),version:revision});revision=d.version;originalToast('Alterações salvas no banco.')}
+async function adminMutation(fn,args){args[0]?.preventDefault?.();if(!isAdmin||busy){originalToast('Aguarde a operação atual.');return}busy=true;const before=JSON.stringify(snapshot());const old=toast;toast=()=>{};try{fn(...args);toast=old;if(JSON.stringify(snapshot())!==before)await persistAdmin()}catch(err){toast=old;originalToast(err.message);try{await loadAccount()}catch{originalToast('Falha ao recarregar. Atualize a página.')}}finally{toast=old;busy=false}}
+createSet=((fn)=>function(...args){return adminMutation(fn,args)})(createSet);
+allocate=((fn)=>function(...args){return adminMutation(fn,args)})(allocate);
+release=((fn)=>function(...args){return adminMutation(fn,args)})(release);
+queueRefunds=((fn)=>function(...args){return adminMutation(fn,args)})(queueRefunds);
+addCredit=((fn)=>function(...args){return adminMutation(fn,args)})(addCredit);
+saveAdminRules=((fn)=>function(...args){return adminMutation(fn,args)})(saveAdminRules);
+saveFxFee=((fn)=>function(...args){return adminMutation(fn,args)})(saveFxFee);
+saveManualRates=((fn)=>function(...args){return adminMutation(fn,args)})(saveManualRates);
+clearManualRates=((fn)=>function(...args){return adminMutation(fn,args)})(clearManualRates);
+decideReview=((fn)=>function(...args){return adminMutation(fn,args)})(decideReview);
+manualPayment=((fn)=>function(...args){return adminMutation(fn,args)})(manualPayment);
+async function memberAction(action,data){if(!currentJoiner||isAdmin||busy)return;busy=true;try{await call(action,data);await loadAccount();originalToast('Solicitação registrada.')}catch(err){originalToast(err.message)}finally{busy=false}}
+function payDemo(){const chosen=ownItems().filter(x=>selected.has(x.id)&&x[activeStage].status==='Liberado');if(!chosen.length){toast('Selecione uma cobrança liberada.');return}const total=chosen.reduce((a,x)=>a+x[activeStage].value,0);const ref=prompt('Total '+money(total)+'\nInforme a referência do Pix já realizado para conferência da ADM. Nenhum pagamento será iniciado pelo site.');if(ref?.trim())memberAction('pay',{ids:chosen.map(x=>x.id),stage:activeStage,ref:ref.trim().slice(0,200)})}
+function requestShip(){const ids=[...document.querySelectorAll('[data-ship]:checked')].map(x=>Number(x.dataset.ship));if(!ids.length){toast('Selecione os itens.');return}memberAction('ship',{ids})}
+function reserve(id){if(!currentJoiner){go('orders');toast('Entre na sua conta para reservar.');return}memberAction('reserve',{id})}
+function addLeftover(){if(!isAdmin)return;const name=prompt('Nome da sobra');if(!name?.trim())return;const raw=prompt('Valor em reais (ex.: 25,00)');if(raw===null)return;const price=Number(raw.replace(',','.'));if(!Number.isFinite(price)||price<0||!raw.trim()){toast('Informe um valor válido.');return}adminMutation(()=>{sets.push({id:Math.max(0,...sets.map(x=>x.id))+1,name:name.trim().slice(0,150),type:'Photocard',cost:money(price),price,color:'lilac',symbol:'✦',state:'available'});renderLeftovers()},[])}
+(async()=>{try{applyPublic(await call('public'));field('connection').textContent='Portal Chewy CEGs · pagamentos conferidos pela ADM.'}catch{field('connection').textContent='Não foi possível conectar. Atualize a página.'}try{const saved=sessionStorage.getItem('chewy-session');if(saved){session=JSON.parse(saved);await loadAccount()}}catch{setSession(null);isAdmin=false;originalReset()}})();

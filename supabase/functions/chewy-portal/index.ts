@@ -1,0 +1,75 @@
+const url=Deno.env.get('SUPABASE_URL')!, secret=Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'authorization, apikey, content-type, x-client-info','Access-Control-Allow-Methods':'POST, OPTIONS','Content-Type':'application/json'};
+const reply=(data:any,status=200)=>new Response(JSON.stringify(data),{status,headers:cors});
+async function api(path:string,opts:RequestInit={},token=secret){
+ const r=await fetch(url+path,{...opts,headers:{apikey:secret,Authorization:'Bearer '+token,'Content-Type':'application/json',...(opts.headers||{})}});
+ const text=await r.text(); let data; try{data=JSON.parse(text)}catch{data=text}
+ if(!r.ok)throw new Error('Operação não concluída ('+r.status+').');return data;
+}
+const emailFor=(h:string)=>'u'+Array.from(new TextEncoder().encode(h),x=>x.toString(16).padStart(2,'0')).join('')+'@joiners.chewycegs.invalid';
+const stages=['item','frete','taxa'];
+const publicData=(s:any)=>({sets:s.sets||[],rules:s.rules||'',fees:s.fees,rates:s.rates});
+Deno.serve(async(req)=>{
+ if(req.method==='OPTIONS')return new Response(null,{headers:cors});
+ if(req.method!=='POST')return reply({error:'Método inválido.'},405);
+ try {
+ const b=await req.json(), action=b.action;
+ const [row]=await api('/rest/v1/chewy_portal_state?id=eq.1&select=version,payload'); const s=row.payload;
+ if(action==='public')return reply(publicData(s));
+ const token=req.headers.get('Authorization')?.replace(/^Bearer /i,'');
+ if(!token)return reply({error:'Entre na sua conta.'},401);
+ let user;try{user=await api('/auth/v1/user',{},token)}catch{return reply({error:'Sessão inválida.'},401)}
+ const [profile]=await api('/rest/v1/profiles?id=eq.'+user.id+'&select=id,username,role');
+ if(!profile)return reply({error:'Conta não cadastrada.'},403);
+ const admin=profile.role==='admin',handle=profile.username;
+ if(!admin&&(!user.app_metadata?.chewy_managed||user.email!==emailFor(handle)))return reply({error:'Conta não cadastrada pela ADM.'},403);
+ if(!admin&&user.app_metadata?.chewy_must_change&&action!=='activate'&&action!=='load')return reply({error:'Altere sua senha provisória.'},403);
+ async function save(next:any,version:number){
+  const rows=await api('/rest/v1/chewy_portal_state?id=eq.1&version=eq.'+version,{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify({payload:next,version:version+1})});
+  if(rows.length!==1)throw new Error('Dados atualizados em outra sessão. Recarregue a página antes de tentar novamente.');
+  return version+1;
+ }
+ if(action==='load'){
+  if(admin){const profiles=await api('/rest/v1/profiles?role=eq.member&select=username');return reply({admin:true,state:s,version:row.version,accounts:profiles.map((p:any)=>p.username).filter(Boolean)})}
+  if(user.app_metadata?.chewy_must_change)return reply({admin:false,handle,mustChange:true});
+  const items=s.items.filter((x:any)=>x.joiner===handle);const ids=new Set(items.map((x:any)=>x.id));
+  return reply({admin:false,handle,state:{...publicData(s),items,history:s.history.filter((x:any)=>x.joiner===handle),shipped:s.shipped.filter((id:number)=>ids.has(id)),reviews:s.reviews.filter((x:any)=>x.joiner===handle)}});
+ }
+ if(action==='activate'&&!admin){
+  if(typeof b.password!=='string'||b.password.length<8||b.password.length>128)throw new Error('Senha inválida.');
+  await api('/auth/v1/admin/users/'+user.id,{method:'PUT',body:JSON.stringify({password:b.password,app_metadata:{...user.app_metadata,chewy_must_change:false}})});
+  return reply({ok:true});
+ }
+ if(action==='addJoiner'&&admin){
+  if(typeof b.handle!=='string'||!/^@[a-z0-9_.]{1,30}$/.test(b.handle)||typeof b.password!=='string'||b.password.length<8||b.password.length>128)throw new Error('Dados inválidos.');
+  const existing=await api('/rest/v1/profiles?username=eq.'+encodeURIComponent(b.handle)+'&select=id');if(existing.length)throw new Error('Este @ já está cadastrado.');
+  await api('/auth/v1/admin/users',{method:'POST',body:JSON.stringify({email:emailFor(b.handle),password:b.password,email_confirm:true,user_metadata:{username:b.handle},app_metadata:{chewy_managed:true,chewy_must_change:true}})});
+  return reply({ok:true});
+ }
+ if(action==='save'&&admin){
+  const next=b.state;
+  if(!next||typeof next!=='object'||JSON.stringify(next).length>4000000||!['items','reviews','history','shipped','refunds','credits','sets'].every(k=>Array.isArray(next[k])))throw new Error('Dados inválidos.');
+  if(b.version!==row.version)throw new Error('Dados atualizados em outra sessão. Recarregue a página.');
+  const version=await save(next,row.version);return reply({ok:true,version});
+ }
+ if(!admin&&action==='pay'){
+  if(!stages.includes(b.stage)||!Array.isArray(b.ids)||!b.ids.length||b.ids.length>100||typeof b.ref!=='string'||!b.ref.trim()||b.ref.length>200)throw new Error('Confira a cobrança.');
+  const ids=[...new Set(b.ids)];const items=ids.map(id=>s.items.find((x:any)=>x.id===id&&x.joiner===handle));
+  if(items.some((x:any)=>!x||x[b.stage]?.status!=='Liberado'||!Number.isFinite(x[b.stage].value)||x[b.stage].value<0))throw new Error('Cobrança indisponível. Atualize a página.');
+  const total=Math.round(items.reduce((a:number,x:any)=>a+x[b.stage].value,0)*100)/100;
+  s.reviews.push({id:s.nextReviewId++,joiner:handle,stage:b.stage,items:items.map((x:any)=>({id:x.id,value:x[b.stage].value})),ref:b.ref.trim(),total,status:'Aguardando confirmação'});
+  items.forEach((x:any)=>x[b.stage].status='Aguardando confirmação');await save(s,row.version);return reply({ok:true});
+ }
+ if(!admin&&action==='ship'){
+  if(!Array.isArray(b.ids)||!b.ids.length||b.ids.length>100)throw new Error('Selecione os itens.');
+  const ids=[...new Set(b.ids)];if(ids.some(id=>!s.items.some((x:any)=>x.id===id&&x.joiner===handle&&x.location==='Chegou à ADM'&&stages.every(k=>x[k].status==='Pago'))||s.shipped.includes(id)))throw new Error('Envio indisponível.');
+  s.shipped.push(...ids);await save(s,row.version);return reply({ok:true});
+ }
+ if(!admin&&action==='reserve'){
+  const x=s.sets.find((v:any)=>v.id===b.id&&v.state==='available');if(!x)throw new Error('Sobra indisponível.');
+  x.state='reserved';s.items.push({id:s.nextId++,name:x.name,platform:'Sobra de CEG',box:'A definir',location:'Reservado',joiner:handle,qty:1,item:{value:x.price,status:'Pendente'},frete:{value:0,status:'Pendente'},taxa:{value:0,status:'Pendente'}});
+  await save(s,row.version);return reply({ok:true});
+ }
+ return reply({error:'Operação não permitida.'},403);
+ }catch(e){return reply({error:e instanceof Error?e.message:'Falha na operação.'},400)}
+});
